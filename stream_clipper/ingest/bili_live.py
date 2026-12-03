@@ -221,7 +221,6 @@ class BiliLiveIngest:
         output_stem = dest_dir / f"{safe_title}_{ts}"
 
         collector = BilibiliLiveCollector(room_id=room_id)
-        collector.start()
 
         recorder, _stdout_log, stderr_log = _start_recording(self.url, output_stem)
         start_time = time.monotonic()
@@ -234,6 +233,7 @@ class BiliLiveIngest:
         )
 
         try:
+            collector.start()
             with Live(console=console, refresh_per_second=2) as live:
                 while True:
                     elapsed = time.monotonic() - start_time
@@ -267,8 +267,10 @@ class BiliLiveIngest:
         except KeyboardInterrupt:
             console.print("\n[yellow]Ctrl+C received, stopping...[/yellow]")
         finally:
-            _graceful_stop_recorder(recorder)
-            collector.stop()
+            try:
+                _graceful_stop_recorder(recorder)
+            finally:
+                collector.stop()
 
         comments = collector.get_comments()
         console.print(

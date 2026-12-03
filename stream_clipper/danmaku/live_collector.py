@@ -64,8 +64,7 @@ class BilibiliLiveCollector:
     """
     Collect danmaku from a Bilibili live room in a background thread.
 
-    Thread-safety: ``_comments`` is guarded by ``_lock``; all mutations
-    happen on the async thread, all reads happen via ``get_comments()``.
+    ``_lock`` guards collected comments and the capture task's lifecycle.
 
     Usage::
 
@@ -84,6 +83,7 @@ class BilibiliLiveCollector:
         self._start_time: float = 0.0
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._task: Optional[asyncio.Task[None]] = None
         self._error: Optional[Exception] = None  # surfaced from background thread
 
     # ------------------------------------------------------------------
@@ -91,18 +91,24 @@ class BilibiliLiveCollector:
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        self._running = True
-        self._error = None
-        self._start_time = time.monotonic()
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._running = True
+            self._error = None
+            self._start_time = time.monotonic()
+            self._thread = threading.Thread(target=self._run_loop, daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self._running = False
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._thread:
-            self._thread.join(timeout=5)
+        with self._lock:
+            if self._running:
+                self._running = False
+                if self._loop is not None and self._task is not None:
+                    self._loop.call_soon_threadsafe(self._task.cancel)
+            thread = self._thread
+        if thread:
+            thread.join(timeout=5)
 
     def get_comments(self) -> List[DanmakuComment]:
         with self._lock:
@@ -118,16 +124,28 @@ class BilibiliLiveCollector:
     # ------------------------------------------------------------------
 
     def _run_loop(self) -> None:
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
         try:
-            self._loop.run_until_complete(self._capture())
+            asyncio.run(self._run_capture())
+        except asyncio.CancelledError:
+            pass
         except Exception as exc:
             # Surface non-cancellation errors so callers can inspect them
             self._error = exc
             console.print(f"[red]LiveCollector error: {exc}[/red]")
+
+    async def _run_capture(self) -> None:
+        with self._lock:
+            if not self._running:
+                return
+            self._loop = asyncio.get_running_loop()
+            self._task = asyncio.current_task()
+        try:
+            await self._capture()
         finally:
-            self._loop.close()
+            with self._lock:
+                self._running = False
+                self._task = None
+                self._loop = None
 
     async def _capture(self) -> None:
         auth_payload = {
@@ -143,7 +161,7 @@ class BilibiliLiveCollector:
 
         while self._running:
             try:
-                async with websockets.connect(_WS_URL, ping_interval=None) as ws:
+                async with websockets.connect(_WS_URL, ping_interval=None, close_timeout=1) as ws:
                     await ws.send(auth_packet)
 
                     async def _heartbeat() -> None:
@@ -167,6 +185,7 @@ class BilibiliLiveCollector:
                                 self._handle_message(msg)
                     finally:
                         hb_task.cancel()
+                        await asyncio.gather(hb_task, return_exceptions=True)
             except Exception:
                 if self._running:
                     await asyncio.sleep(3)  # reconnect after brief pause
